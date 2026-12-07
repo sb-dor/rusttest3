@@ -376,7 +376,8 @@ mod tests {
 native/src/
 ├── lib.rs       ← только список модулей
 ├── simple.rs    ← native_add, native_greet, native_free_string
-└── counter.rs   ← counter_add, counter_reset, counter_value
+├── counter.rs   ← counter_add, counter_reset, counter_value
+└── work.rs      ← work_sum, work_sum_start (долгие функции)
 ```
 
 #### `native/src/lib.rs` (заменить целиком)
@@ -384,6 +385,7 @@ native/src/
 ```rust
 pub mod simple;
 pub mod counter;
+pub mod work;
 ```
 
 #### `native/src/simple.rs` (новый файл)
@@ -436,6 +438,136 @@ mod tests {
 
 **`counter_add` принимает шаг, а не новое значение.** `counter_add(1)` прибавляет 1 и возвращает результат. Если написать `counter_add(_counter + 1)`, счётчик растёт как 1, 3, 7, 15… Это реальный случай: так было в тестовом проекте, пока его не проверили на эмуляторе.
 
+#### `native/src/work.rs` (новый файл): долгие функции и асинхронность
+
+**Вызов через FFI всегда синхронный.** `@Native`-функция не может вернуть `Future`. Пока Rust работает, isolate, который его вызвал, ждёт. Во Flutter это UI, поэтому вызов на 300 мс — это около 18 пропущенных кадров. Асинхронность делается вокруг вызова:
+
+| Способ | Когда подходит |
+| --- | --- |
+| Обычный вызов | функция быстрая, микросекунды: `native_add`, `counter_add` |
+| `Isolate.run(() => raw.work_sum(n, ms))` | одна долгая функция, результат приходит один раз. Так делает frustbite |
+| Поток в Rust + `NativeCallable.listener` | нужен прогресс или много событий: Rust сам запускает поток и зовёт Dart-callback |
+
+```rust
+//! Долгая работа: обычная функция и функция со своим потоком и callback.
+use std::{thread, time::Duration};
+
+/// Считает сумму 1..=n и ждёт `ms` миллисекунд, будто считает долго.
+/// Блокирует поток, из которого её вызвали.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum(n: i64, ms: i64) -> i64 {
+    thread::sleep(Duration::from_millis(ms as u64));
+    (1..=n).sum()
+}
+
+/// Callback для `work_sum_start`: прогресс в процентах и результат.
+/// Результат имеет смысл, только когда `progress == 100`.
+pub type WorkCallback = extern "C" fn(progress: i64, result: i64);
+
+/// Запускает подсчёт в новом потоке Rust и сразу возвращается.
+/// `callback` вызывается из этого потока: 0, 25, 50, 75 и 100 с результатом.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum_start(n: i64, ms: i64, callback: WorkCallback) {
+    thread::spawn(move || {
+        for progress in [0, 25, 50, 75] {
+            callback(progress, 0);
+            thread::sleep(Duration::from_millis(ms as u64 / 4));
+        }
+        callback(100, (1..=n).sum());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum() {
+        assert_eq!(work_sum(100, 0), 5050);
+    }
+}
+```
+
+**В `tool/ffigen.dart` добавьте в `Visitor` строку**, чтобы ffigen создал именованный тип callback-а (`WorkCallbackFunction`):
+
+```dart
+typealias: (node) => node.isIncluded = TypealiasInclude.ifUsed,
+```
+
+`= true` здесь не скомпилируется: это enum, а не `bool`.
+
+Обёртка `lib/src/work.dart`:
+
+```dart
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:isolate';
+
+import 'native_bindings.g.dart' as raw;
+
+abstract final class Work {
+  /// Синхронно: текущий isolate (во Flutter это UI) ждёт, пока Rust считает.
+  static int sumSync(int n, {int ms = 0}) => raw.work_sum(n, ms);
+
+  /// Через Isolate.run: тот же синхронный вызов, но в отдельном isolate.
+  static Future<int> sum(int n, {int ms = 0}) =>
+      Isolate.run(() => raw.work_sum(n, ms));
+
+  /// Через поток Rust: Rust сам запускает поток и шлёт прогресс в callback.
+  static Future<int> sumWithProgress(
+    int n, {
+    int ms = 0,
+    void Function(int percent)? onProgress,
+  }) {
+    final done = Completer<int>();
+    late final NativeCallable<raw.WorkCallbackFunction> callback;
+    callback = NativeCallable<raw.WorkCallbackFunction>.listener((
+      int progress,
+      int result,
+    ) {
+      onProgress?.call(progress);
+      if (progress == 100) {
+        callback.close(); // Rust больше не позовёт — закрываем
+        done.complete(result);
+      }
+    });
+    raw.work_sum_start(n, ms, callback.nativeFunction);
+    return done.future;
+  }
+}
+```
+
+Как пользоваться на странице (поля и методы внутри `State`):
+
+```dart
+String _status = '';
+
+// Isolate.run: просто await, UI продолжает рисоваться.
+Future<void> _sum() async {
+  final sum = await Work.sum(1000000, ms: 2000);
+  if (mounted) setState(() => _status = 'Сумма: $sum');
+}
+
+// Поток Rust: прогресс приходит по ходу работы.
+Future<void> _sumWithProgress() async {
+  final sum = await Work.sumWithProgress(
+    1000000,
+    ms: 2000,
+    onProgress: (p) {
+      if (mounted) setState(() => _status = 'Считаю: $p%');
+    },
+  );
+  if (mounted) setState(() => _status = 'Сумма: $sum');
+}
+```
+
+Главное:
+- **`Isolate.run`** — самый простой способ: тот же синхронный вызов, но в отдельном isolate. Rust-библиотека видна из любого isolate.
+- **В `Isolate.run` отправляются только числа, строки, списки.** `Finalizable`-объект (например, `Calc` из раздела 13) не отправить: Dart падает с `object is unsendable`. Поэтому передают его адрес как `int`, а после `await` вызывают `_keepAlive()` (раздел 14.4).
+- **`NativeCallable.listener`:** вызов из потока Rust не выполняется сразу, а встаёт в очередь событий isolate-а. Поэтому callback возвращает только `void`, и Rust не ждёт Dart. После последнего вызова обязателен `close()`.
+- **`if (mounted)` обязателен:** Rust досчитает, даже если страницу уже закрыли.
+- Как проверить, что UI не блокируется, тесты, страница с прогрессом и `pushAsync` для Rust-объекта — в разделе 14.
+
 #### Правила
 
 - **Нет строки `pub mod` — нет функций.** Файл без строки `pub mod <имя>;` в `lib.rs` не компилируется вовсе, и cbindgen его тоже не видит. Ошибки не будет: функции просто не появятся ни в `.h`, ни в `native_bindings.g.dart`.
@@ -457,8 +589,8 @@ native/src/
 
 #### Что ещё менять
 
-**Ничего:**
-- `cbindgen.toml`, `tool/ffigen.dart` и `hook/build.dart` остаются как есть. Hook следит за всеми `.rs` в `native/src/`, включая подпапки.
+**Почти ничего:**
+- `cbindgen.toml` и `hook/build.dart` остаются как есть, `tool/ffigen.dart` тоже, кроме строки `typealias` для callback-а из `work.rs`. Hook следит за всеми `.rs` в `native/src/`, включая подпапки.
 - После добавления файла запустите `dart run tool/ffigen.dart`. Функции из всех модулей попадут в **один** `lib/src/native_bindings.g.dart`. Как разложить их по отдельным `.g.dart`, описано в разделе 11.1.
 
 Обёртку для нового модуля удобно держать в отдельном Dart-файле, например `lib/src/counter.dart`:
@@ -477,7 +609,8 @@ abstract final class Counter {
 > **Проверено** на копии проекта:
 > - `simple.rs` + `counter.rs` + `audio/volume.rs`, подключённые через `pub mod`: `cargo test` прошёл (2 теста), в привязках все 7 функций, `flutter analyze` без замечаний, `flutter test` прошёл;
 > - вариант с `mod` вместо `pub mod`: cbindgen видит все функции, и `nm` находит в `libnative.dylib` все 6 экспортированных функций;
-> - одинаковые имена в двух файлах дают ошибку сборки.
+> - одинаковые имена в двух файлах дают ошибку сборки;
+> - `work.rs` и обёртка: `Isolate.run` и callback из потока Rust возвращают результат, пример со страницы показывает его в обоих вариантах (`flutter test`).
 
 ### `native/build.rs` (новый файл)
 
@@ -1133,7 +1266,7 @@ lib/src/
 
 Чем это отличается от нашего примера: у pixer обёртка — **класс с экземплярами**, потому что каждый `Pixer` владеет своим Rust-объектом. У нас методы `static`, потому что Rust-функции либо без состояния (`add`), либо с одним глобальным состоянием (`COUNTER`).
 
-Правило: если Rust отдаёт указатель на объект, который потом надо освободить, делайте класс с экземплярами и `NativeFinalizer`, как в pixer.
+Правило: если Rust отдаёт указатель на объект, который потом надо освободить, делайте класс с экземплярами и `NativeFinalizer`, как в pixer. Пример с освобождением памяти при закрытии страницы — в разделе 13.
 
 Не копируйте `tool/generate_bindings.dart` из pixer как есть: там ffigen 20 со старым API (`headers:`, `functions: Functions(include: ...)`). В ffigen 23 это `input:` и `visitors:`, как в шаге 4.
 
@@ -1722,6 +1855,550 @@ hooks:
   ```
   Нужно ли это Flutter-приложению под Windows, я не проверял.
 - **Почему флаги в `build.rs`, а не в `.cargo/config.toml`, как у pixer.** Переменная окружения `RUSTFLAGS` у того, кто собирает, **заменяет** `rustflags` из `config.toml`, и флаг 16 КБ тихо пропадёт. Вывод `build.rs` применяется всегда. Это объяснение из комментария в `native/build.rs` frustbite.
+
+---
+
+## 13. Память: кто и когда её освобождает
+
+Вопрос: Rust-логика используется на одной странице приложения. Что будет с памятью, когда страницу закрыли?
+
+**Коротко:** сборщик мусора Dart освобождает только память Dart. Память, которую выделил Rust, он не видит. Её освобождает Rust: сам, если она не вышла за пределы функции, или когда Dart вызовет функцию освобождения.
+
+### 13.1. Что где живёт
+
+| Что | Чья память | Когда освобождается |
+| --- | --- | --- |
+| Сама библиотека `libnative` (код) | процесса | никогда: загружается при первом вызове и не выгружается до конца процесса |
+| `static` в Rust (`COUNTER`) | Rust | никогда. Закрыли страницу, значение осталось. Открыли снова, и `counter_value()` вернёт старое |
+| Локальные переменные внутри Rust-функции (`Vec`, `String`, `Box`) | Rust | сами, в конце функции (`drop`). Ничего делать не надо |
+| `int`, `double`, `bool` в аргументах и результате | копируются | освобождать нечего |
+| Указатель, который вернул Rust (`into_raw`: строка, объект) | Rust | только когда Dart вызовет `*_free`. Не вызвал — утечка |
+| Строка, которую передал Dart (`toNativeUtf8`) | нативная куча (malloc) | только `calloc.free` или `arena` |
+| Поля `State`, другие Dart-объекты | Dart | сборщик мусора, после того как страницу убрали |
+
+- В rusttest3 (`native_add`, `counter_add`) освобождать нечего: там только `int`.
+- Счётчик живёт в `static` и переживает закрытие страницы. Если каждой странице нужен свой, свежий, делайте объект, как в 13.2.
+- Когда процесс приложения завершён, ОС забирает всю его память: и Rust, и Dart.
+
+### 13.2. Rust-объект на время жизни страницы
+
+Схема:
+1. Rust создаёт объект в куче и отдаёт Dart указатель (`Box::into_raw`). С этого момента Rust сам его не освободит.
+2. Dart держит указатель, пока открыта страница.
+3. В `dispose()` страницы Dart вызывает `calc_free`. `Box::from_raw` возвращает владение Rust, и `drop` освобождает объект вместе со всем, что внутри (`Vec`).
+
+`native/src/calc.rs` (и `pub mod calc;` в `native/src/lib.rs`):
+
+```rust
+//! Объект, который живёт, пока открыта страница.
+use std::sync::atomic::{AtomicI64, Ordering};
+
+/// Сколько `Calc` сейчас живо. Только для проверки, что нет утечек.
+static LIVE: AtomicI64 = AtomicI64::new(0);
+
+/// Хранит введённые числа. Поля Dart не видит: для него это просто указатель.
+pub struct Calc {
+    numbers: Vec<i64>,
+}
+
+impl Drop for Calc {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Создаёт `Calc`. Освободить через `calc_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn calc_new() -> *mut Calc {
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    Box::into_raw(Box::new(Calc { numbers: Vec::new() }))
+}
+
+/// Добавляет число и возвращает сумму всех чисел.
+///
+/// # Safety
+/// `calc` получен из `calc_new` и ещё не освобождён.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calc_push(calc: *mut Calc, value: i64) -> i64 {
+    let calc = unsafe { &mut *calc };
+    calc.numbers.push(value);
+    calc.numbers.iter().sum()
+}
+
+/// Освобождает `Calc` вместе с его `Vec`.
+///
+/// # Safety
+/// `calc` получен из `calc_new` и ещё не освобождён (или null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calc_free(calc: *mut Calc) {
+    if !calc.is_null() {
+        drop(unsafe { Box::from_raw(calc) });
+    }
+}
+
+/// Сколько `Calc` сейчас не освобождено.
+#[unsafe(no_mangle)]
+pub extern "C" fn calc_live_count() -> i64 {
+    LIVE.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_push_free() {
+        let before = calc_live_count();
+        let calc = calc_new();
+        assert_eq!(unsafe { calc_push(calc, 2) }, 2);
+        assert_eq!(unsafe { calc_push(calc, 3) }, 5);
+        unsafe { calc_free(calc) };
+        assert_eq!(calc_live_count(), before);
+    }
+}
+```
+
+- cbindgen делает из `Calc` непрозрачный тип `typedef struct Calc Calc;`: поля в `.h` не попадают. ffigen делает из него `final class Calc extends ffi.Opaque {}`.
+- ffigen при этом пишет `[WARNING]: No definition found for declaration ... Calc`. Для непрозрачного типа это нормально.
+- `calc_live_count` и `LIVE` нужны только для проверки утечек, в своём коде их можно не делать.
+
+`lib/src/calc.dart`: обёртка
+
+```dart
+import 'dart:ffi';
+
+import 'native_bindings.g.dart' as raw;
+
+/// Rust-объект `Calc`. Его память выделил Rust, сборщик мусора Dart о ней
+/// не знает. Освобождаем сами в [dispose]; NativeFinalizer — страховка,
+/// если [dispose] забыли вызвать.
+final class Calc implements Finalizable {
+  Calc() : _ptr = raw.calc_new() {
+    _finalizer.attach(this, _ptr.cast(), detach: this);
+  }
+
+  static final _finalizer = NativeFinalizer(
+    Native.addressOf<NativeFunction<Void Function(Pointer<raw.Calc>)>>(
+      raw.calc_free,
+    ).cast(),
+  );
+
+  /// Сколько `Calc` сейчас живо в Rust. Для тестов и отладки.
+  static int get liveCount => raw.calc_live_count();
+
+  Pointer<raw.Calc> _ptr;
+
+  /// Добавляет число, возвращает сумму.
+  int push(int value) {
+    if (_ptr == nullptr) throw StateError('Calc уже освобождён');
+    return raw.calc_push(_ptr, value);
+  }
+
+  /// Освобождает память в Rust. Повторный вызов ничего не делает.
+  void dispose() {
+    if (_ptr == nullptr) return;
+    _finalizer.detach(this); // иначе finalizer освободит второй раз
+    raw.calc_free(_ptr);
+    _ptr = nullptr;
+  }
+}
+```
+
+`lib/calc_page.dart`: страница
+
+```dart
+import 'package:material_ui/material_ui.dart';
+
+import 'src/calc.dart';
+
+/// Страница со своим Rust-объектом: создаётся с ней, освобождается с ней.
+class CalcPage extends StatefulWidget {
+  const CalcPage({super.key});
+
+  @override
+  State<CalcPage> createState() => _CalcPageState();
+}
+
+class _CalcPageState extends State<CalcPage> {
+  final _calc = Calc(); // память в Rust выделена здесь
+  int _sum = 0;
+
+  @override
+  void dispose() {
+    _calc.dispose(); // страницу закрыли — память в Rust освобождена
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Calc')),
+    body: Center(
+      child: FilledButton(
+        onPressed: () => setState(() => _sum = _calc.push(5)),
+        child: Text('Сумма: $_sum'),
+      ),
+    ),
+  );
+}
+```
+
+`test/calc_test.dart`
+
+```dart
+import 'package:ffi_hello/calc_page.dart';
+import 'package:ffi_hello/src/calc.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+void main() {
+  test('dispose освобождает память в Rust', () {
+    final before = Calc.liveCount;
+    final calc = Calc();
+    expect(Calc.liveCount, before + 1);
+    expect(calc.push(2), 2);
+    expect(calc.push(3), 5);
+
+    calc.dispose();
+    expect(Calc.liveCount, before);
+    calc.dispose(); // второй раз — ничего
+    expect(Calc.liveCount, before);
+    expect(() => calc.push(1), throwsStateError);
+  });
+
+  testWidgets('закрыли страницу — Calc освобождён', (tester) async {
+    final before = Calc.liveCount;
+    await tester.pumpWidget(const MaterialApp(home: CalcPage()));
+    expect(Calc.liveCount, before + 1);
+
+    await tester.tap(find.text('Сумма: 0'));
+    await tester.pump();
+    await tester.tap(find.text('Сумма: 5'));
+    await tester.pump();
+    expect(find.text('Сумма: 10'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox()); // страницы больше нет
+    expect(Calc.liveCount, before);
+  });
+}
+```
+
+Правила:
+- **`dispose()` в `State` — главное место.** Создали объект в поле или в `initState`, освобождаете в `dispose`. Не в `deactivate` и не в `build`.
+- **`NativeFinalizer` — страховка, а не замена `dispose`.** Он срабатывает после сборки мусора, а когда она будет, заранее неизвестно. Проверено: 1000 объектов `Calc` без `dispose` освободились после нескольких сборок мусора.
+- **`detach` в `dispose()` обязателен.** Иначе finalizer потом вызовет `calc_free` второй раз (double free), и приложение упадёт.
+- **После `dispose` указатель равен `nullptr`.** Повторный `dispose` ничего не делает, а `push` бросает `StateError`. Обращение к освобождённой памяти (use-after-free) роняет приложение целиком, это не Dart-исключение.
+- **`implements Finalizable`** не даёт Dart собрать объект, пока идёт вызов с его указателем.
+- **Большой Rust-объект** (картинка, аудиобуфер): передайте размер, `_finalizer.attach(this, _ptr.cast(), detach: this, externalSize: bytes)`. Без этого сборщик мусора не знает про Rust-память и не торопится. Этот параметр я не проверял.
+- **Объект нужен нескольким страницам:** создайте его выше по дереву (в scope, провайдере) и освобождайте там же, в его `dispose`.
+- **`Native.addressOf` здесь из `dart:ffi`.** Если в том же файле импортирована обёртка `Native` из шага 6, имена столкнутся: импортируйте её с префиксом или назовите иначе.
+
+### 13.3. Строки: короче через `arena`
+
+`Native.greet` из шага 6 работает по тому же правилу: `native_free_string` для того, что выделил Rust, `calloc.free` для того, что выделил Dart. С `arena` (так делает pixer) Dart-сторону освобождать вручную не нужно:
+
+```dart
+  static String greet(String name) => using((arena) {
+    // Всё, что выделено через arena, освободится при выходе из using.
+    final result = raw.native_greet(name.toNativeUtf8(allocator: arena).cast());
+    try {
+      return result.cast<Utf8>().toDartString();
+    } finally {
+      raw.native_free_string(result); // это выделил Rust — освобождает Rust
+    }
+  });
+```
+
+Это замена метода `greet` в `abstract final class Native` из шага 6.
+
+### 13.4. Как проверить, что нет утечек
+
+- **Счётчик живых объектов в Rust**, как `calc_live_count`: тест открывает и закрывает страницу и сравнивает числа (`test/calc_test.dart` выше).
+- **DevTools → Memory** считает Dart-кучу, Rust-объектов в ней нет. Rust-память видна только в общей памяти процесса (RSS).
+- **Нативные профайлеры:** Xcode Instruments (Allocations, Leaks) для iOS и macOS, Android Studio Profiler (Native memory) для Android.
+
+> **Проверено** на macOS: `cargo test`, `flutter test` (оба теста из 13.2), `flutter analyze`. Отдельно проверены страховка `NativeFinalizer` (1000 объектов без `dispose`) и вариант с `arena`. На устройстве не запускал.
+
+---
+
+## 14. Асинхронность: долгий Rust без зависания UI
+
+**Главное:** вызов через FFI всегда синхронный. `@Native`-функция не может вернуть `Future`. Пока Rust работает, isolate, который его вызвал, стоит. Во Flutter главный isolate рисует UI, поэтому вызов на 300 мс — это около 18 пропущенных кадров при 60 Гц.
+
+Асинхронность делается одним из способов:
+
+| Способ | Когда подходит | Кто даёт поток |
+| --- | --- | --- |
+| Обычный вызов | функция быстрая (микросекунды): `native_add`, `counter_add` | никто, всё в текущем isolate |
+| `Isolate.run(() => raw.f(...))` | одна долгая функция, результат приходит один раз | Dart: новый isolate |
+| `NativeCallable.listener` и поток в Rust | нужен прогресс или много событий; Rust сам решает, когда звать | Rust: `thread::spawn`, tokio |
+
+- **frustbite** использует `Isolate.run` в `lib/src/backend_native.dart` (`waveformAsync`, `decodeAsync`, `renderAsync`).
+- **pixer** обходится только синхронными вызовами, многие помечены `isLeaf`.
+
+### 14.1. Rust: `native/src/work.rs`
+
+Подключается строкой `pub mod work;` в `native/src/lib.rs`.
+
+```rust
+//! Долгая работа: обычная функция и функция со своим потоком и callback.
+use std::{thread, time::Duration};
+
+/// Считает сумму 1..=n и ждёт `ms` миллисекунд, будто считает долго.
+/// Блокирует поток, из которого её вызвали.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum(n: i64, ms: i64) -> i64 {
+    thread::sleep(Duration::from_millis(ms as u64));
+    (1..=n).sum()
+}
+
+/// Callback для `work_sum_start`: прогресс в процентах и результат.
+/// Результат имеет смысл, только когда `progress == 100`.
+pub type WorkCallback = extern "C" fn(progress: i64, result: i64);
+
+/// Запускает подсчёт в новом потоке Rust и сразу возвращается.
+/// `callback` вызывается из этого потока: 0, 25, 50, 75 и 100 с результатом.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum_start(n: i64, ms: i64, callback: WorkCallback) {
+    thread::spawn(move || {
+        for progress in [0, 25, 50, 75] {
+            callback(progress, 0);
+            thread::sleep(Duration::from_millis(ms as u64 / 4));
+        }
+        callback(100, (1..=n).sum());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum() {
+        assert_eq!(work_sum(100, 0), 5050);
+    }
+}
+```
+
+- Тип `extern "C" fn(...)` cbindgen превращает в `typedef void (*WorkCallback)(int64_t progress, int64_t result);`.
+- **В `tool/ffigen.dart` добавьте строку в `Visitor`:**
+  ```dart
+  typealias: (node) => node.isIncluded = TypealiasInclude.ifUsed,
+  ```
+  Тогда ffigen создаст `WorkCallbackFunction` и `DartWorkCallbackFunction`. Без этой строки тип callback-а будет расписан прямо в сигнатуре `work_sum_start`, и в Dart его придётся повторять вручную. `= true` здесь не скомпилируется: это enum, а не `bool`.
+
+### 14.2. Dart: `lib/src/work.dart`
+
+```dart
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:isolate';
+
+import 'native_bindings.g.dart' as raw;
+
+abstract final class Work {
+  /// Синхронно: текущий isolate (во Flutter это UI) ждёт, пока Rust считает.
+  static int sumSync(int n, {int ms = 0}) => raw.work_sum(n, ms);
+
+  /// Через Isolate.run: тот же синхронный вызов, но в отдельном isolate.
+  static Future<int> sum(int n, {int ms = 0}) =>
+      Isolate.run(() => raw.work_sum(n, ms));
+
+  /// Через поток Rust: Rust сам запускает поток и шлёт прогресс в callback.
+  static Future<int> sumWithProgress(
+    int n, {
+    int ms = 0,
+    void Function(int percent)? onProgress,
+  }) {
+    final done = Completer<int>();
+    late final NativeCallable<raw.WorkCallbackFunction> callback;
+    callback = NativeCallable<raw.WorkCallbackFunction>.listener((
+      int progress,
+      int result,
+    ) {
+      onProgress?.call(progress);
+      if (progress == 100) {
+        callback.close(); // Rust больше не позовёт — закрываем
+        done.complete(result);
+      }
+    });
+    raw.work_sum_start(n, ms, callback.nativeFunction);
+    return done.future;
+  }
+}
+```
+
+**`Isolate.run`:**
+- создаёт isolate, выполняет в нём функцию, возвращает результат, и isolate завершается;
+- Rust-библиотека видна из любого isolate, ничего настраивать не надо;
+- замыкание может захватывать только то, что можно отправить в другой isolate: числа, строки, списки. `Finalizable`-объект нельзя, см. 14.4;
+- создание isolate-а стоит времени. Для очень частых мелких вызовов держат один долгоживущий isolate (`Isolate.spawn` и `SendPort`).
+
+**`NativeCallable.listener`:**
+- даёт указатель на C-функцию (`nativeFunction`), которую можно звать из любого потока;
+- вызов не выполняется сразу, он встаёт в очередь событий isolate-а. Dart-функция выполнится, когда isolate освободится. Поэтому callback возвращает только `void`, и Rust не ждёт Dart;
+- **`close()` обязателен.** Открытый listener держит isolate живым. Закрывайте после последнего вызова из Rust. Если Rust вызовет уже закрытый callback, поведение не определено, приложение может упасть;
+- `NativeCallable.isolateLocal` для потоков Rust не подходит: его можно звать только из того же потока и только во время вызова из Dart.
+
+### 14.3. Страница: `lib/work_page.dart`
+
+```dart
+import 'package:material_ui/material_ui.dart';
+
+import 'src/work.dart';
+
+/// Долгая работа в Rust, а UI не зависает и показывает прогресс.
+class WorkPage extends StatefulWidget {
+  const WorkPage({super.key});
+
+  @override
+  State<WorkPage> createState() => _WorkPageState();
+}
+
+class _WorkPageState extends State<WorkPage> {
+  String _status = 'Готово к запуску';
+
+  Future<void> _start() async {
+    final sum = await Work.sumWithProgress(
+      1000000,
+      ms: 2000,
+      onProgress: (p) {
+        if (mounted) setState(() => _status = 'Считаю: $p%');
+      },
+    );
+    // Страницу могли закрыть, пока Rust считал.
+    if (mounted) setState(() => _status = 'Сумма: $sum');
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Work')),
+    body: Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 16,
+        children: [
+          Text(_status),
+          const CircularProgressIndicator(), // крутится — UI не завис
+          FilledButton(onPressed: _start, child: const Text('Посчитать')),
+        ],
+      ),
+    ),
+  );
+}
+```
+
+- **`if (mounted)` обязателен.** Rust досчитает, даже если страницу закрыли, и `setState` после `dispose` бросит ошибку.
+- `CircularProgressIndicator` крутится всё время подсчёта: UI не завис.
+
+### 14.4. Rust-объект из раздела 13 в другом isolate
+
+Добавьте в класс `Calc` (`lib/src/calc.dart`) этот метод и `import 'dart:isolate';`:
+
+```dart
+  /// То же, что [push], но в отдельном isolate.
+  Future<int> pushAsync(int value) async {
+    if (_ptr == nullptr) throw StateError('Calc уже освобождён');
+    // Calc — Finalizable, в другой isolate его не отправить. Отправляем адрес.
+    final address = _ptr.address;
+    try {
+      return await Isolate.run(
+        () => raw.calc_push(Pointer.fromAddress(address), value),
+      );
+    } finally {
+      _keepAlive(); // this нужен и после await: finalizer не сработает раньше
+    }
+  }
+
+  @pragma('vm:never-inline')
+  void _keepAlive() {}
+```
+
+- **`Calc` в другой isolate не отправить.** Если захватить `calc` в замыкании, `Isolate.run` упадёт с `Illegal argument in isolate message: object is unsendable ... Class: Calc` (проверено). Поэтому отправляем адрес, обычное `int`. Так же делает frustbite.
+- **`_keepAlive()` после `await`** держит `this` живым до конца вызова. Иначе сборщик мусора мог бы собрать `Calc`, `NativeFinalizer` освободил бы память, а Rust в это время ещё работал бы с ней. `vm:never-inline` не даёт компилятору выбросить пустой вызов.
+- **Не вызывайте `dispose()`, пока `pushAsync` не завершился.** Rust будет работать с освобождённой памятью, и приложение упадёт.
+- **Два вызова одновременно** — это `&mut` к одному объекту из двух потоков, гонка данных. Либо не запускайте их параллельно, либо держите данные в Rust под `Mutex`.
+
+### 14.5. `test/work_test.dart`
+
+```dart
+import 'dart:async';
+
+import 'package:ffi_hello/src/calc.dart';
+import 'package:ffi_hello/src/work.dart';
+import 'package:ffi_hello/work_page.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// Сколько раз сработал таймер, пока шла работа. 0 — isolate был занят.
+Future<int> ticksDuring(FutureOr<void> Function() work) async {
+  var ticks = 0;
+  final timer = Timer.periodic(
+    const Duration(milliseconds: 10),
+    (_) => ticks++,
+  );
+  await work();
+  final result = ticks;
+  timer.cancel();
+  return result;
+}
+
+void main() {
+  test('синхронный вызов блокирует isolate', () async {
+    expect(await ticksDuring(() => Work.sumSync(100, ms: 300)), 0);
+  });
+
+  test('Isolate.run не блокирует', () async {
+    late int sum;
+    final ticks = await ticksDuring(() async {
+      sum = await Work.sum(100, ms: 300);
+    });
+    expect(sum, 5050);
+    expect(ticks, greaterThan(5));
+  });
+
+  test('callback из потока Rust: прогресс и результат', () async {
+    final progress = <int>[];
+    final sum = await Work.sumWithProgress(
+      100,
+      ms: 200,
+      onProgress: progress.add,
+    );
+    expect(sum, 5050);
+    expect(progress, [0, 25, 50, 75, 100]);
+  });
+
+  test('Rust-объект в Isolate.run', () async {
+    final calc = Calc();
+    expect(await calc.pushAsync(2), 2);
+    expect(await calc.pushAsync(3), 5);
+    calc.dispose();
+  });
+
+  testWidgets('страница показывает результат', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: WorkPage()));
+    await tester.tap(find.text('Посчитать'));
+    // Настоящее время: Rust работает в своём потоке.
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 2500)),
+    );
+    await tester.pump();
+    expect(find.text('Сумма: 500000500000'), findsOneWidget);
+  });
+}
+```
+
+- Таймер считает, сколько раз isolate успел заняться другими делами, пока шла работа. После синхронного вызова получается 0, после `Isolate.run` — больше 5.
+- В `testWidgets` время ненастоящее, а поток Rust работает в настоящем. Поэтому ожидание идёт через `tester.runAsync`.
+
+### 14.6. Что ещё бывает (не проверял)
+
+- **Отмена.** В Rust-объект задачи кладут `AtomicBool`, функция `*_cancel` ставит флаг, поток Rust его проверяет и выходит.
+- **Поток событий.** Если listener вызывается много раз без конца, вместо `Completer` берут `StreamController` и закрывают listener в `onCancel`.
+- **async в Rust (tokio).** Rust держит `static RUNTIME: OnceLock<Runtime>`, запускает задачу через `RUNTIME.spawn(...)` и по завершении зовёт тот же callback. Для Dart это выглядит так же, как `NativeCallable.listener` из 14.2.
+- **Ошибки.** Если поток Rust паникует, callback никто не позовёт, и `Future` повиснет навсегда. Ловите панику через `std::panic::catch_unwind` и передавайте в callback код ошибки.
+- **`isLeaf`.** Очень быстрые функции можно пометить в `Visitor`: `node.isLeaf = true`. Такой вызов дешевле, но функция не должна долго работать и не может вызывать Dart. frustbite помечает так только список дешёвых функций (`_leafSymbols` в `tool/generate_bindings.dart`).
+
+> **Проверено** на macOS: `cargo test`, `flutter test` (5 тестов из 14.5 и тесты из 13.2), `flutter analyze`. На устройстве не запускал.
 
 ---
 

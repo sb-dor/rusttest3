@@ -376,7 +376,8 @@ When you have many functions, keeping everything in `lib.rs` gets awkward. You s
 native/src/
 ├── lib.rs       ← only the list of modules
 ├── simple.rs    ← native_add, native_greet, native_free_string
-└── counter.rs   ← counter_add, counter_reset, counter_value
+├── counter.rs   ← counter_add, counter_reset, counter_value
+└── work.rs      ← work_sum, work_sum_start (long functions)
 ```
 
 #### `native/src/lib.rs` (replace entirely)
@@ -384,6 +385,7 @@ native/src/
 ```rust
 pub mod simple;
 pub mod counter;
+pub mod work;
 ```
 
 #### `native/src/simple.rs` (new file)
@@ -436,6 +438,136 @@ mod tests {
 
 **`counter_add` takes a step, not the new value.** `counter_add(1)` adds 1 and returns the result. If you write `counter_add(_counter + 1)`, the counter grows as 1, 3, 7, 15… This is a real case: it happened in the test project until it was checked on the emulator.
 
+#### `native/src/work.rs` (new file): long functions and async
+
+**An FFI call is always synchronous.** An `@Native` function can't return a `Future`. While Rust is working, the isolate that called it waits. In Flutter that's the UI, so a 300 ms call means about 18 dropped frames. Async is built around the call:
+
+| Way | When it fits |
+| --- | --- |
+| A plain call | the function is fast, microseconds: `native_add`, `counter_add` |
+| `Isolate.run(() => raw.work_sum(n, ms))` | one long function, the result arrives once. frustbite does this |
+| A thread in Rust + `NativeCallable.listener` | you need progress or many events: Rust starts its own thread and calls a Dart callback |
+
+```rust
+//! Long work: a plain function and a function with its own thread and callback.
+use std::{thread, time::Duration};
+
+/// Computes the sum 1..=n and waits `ms` milliseconds, as if it took long.
+/// Blocks the thread it was called from.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum(n: i64, ms: i64) -> i64 {
+    thread::sleep(Duration::from_millis(ms as u64));
+    (1..=n).sum()
+}
+
+/// Callback for `work_sum_start`: progress in percent and the result.
+/// The result only means something when `progress == 100`.
+pub type WorkCallback = extern "C" fn(progress: i64, result: i64);
+
+/// Starts the computation in a new Rust thread and returns right away.
+/// `callback` is called from that thread: 0, 25, 50, 75, and 100 with the result.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum_start(n: i64, ms: i64, callback: WorkCallback) {
+    thread::spawn(move || {
+        for progress in [0, 25, 50, 75] {
+            callback(progress, 0);
+            thread::sleep(Duration::from_millis(ms as u64 / 4));
+        }
+        callback(100, (1..=n).sum());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum() {
+        assert_eq!(work_sum(100, 0), 5050);
+    }
+}
+```
+
+**In `tool/ffigen.dart`, add a line to the `Visitor`** so ffigen creates a named callback type (`WorkCallbackFunction`):
+
+```dart
+typealias: (node) => node.isIncluded = TypealiasInclude.ifUsed,
+```
+
+`= true` won't compile here: it's an enum, not a `bool`.
+
+The wrapper, `lib/src/work.dart`:
+
+```dart
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:isolate';
+
+import 'native_bindings.g.dart' as raw;
+
+abstract final class Work {
+  /// Synchronous: the current isolate (the UI in Flutter) waits while Rust works.
+  static int sumSync(int n, {int ms = 0}) => raw.work_sum(n, ms);
+
+  /// Via Isolate.run: the same synchronous call, but in a separate isolate.
+  static Future<int> sum(int n, {int ms = 0}) =>
+      Isolate.run(() => raw.work_sum(n, ms));
+
+  /// Via a Rust thread: Rust starts its own thread and sends progress to a callback.
+  static Future<int> sumWithProgress(
+    int n, {
+    int ms = 0,
+    void Function(int percent)? onProgress,
+  }) {
+    final done = Completer<int>();
+    late final NativeCallable<raw.WorkCallbackFunction> callback;
+    callback = NativeCallable<raw.WorkCallbackFunction>.listener((
+      int progress,
+      int result,
+    ) {
+      onProgress?.call(progress);
+      if (progress == 100) {
+        callback.close(); // Rust won't call again, so close it
+        done.complete(result);
+      }
+    });
+    raw.work_sum_start(n, ms, callback.nativeFunction);
+    return done.future;
+  }
+}
+```
+
+How to use it on a page (fields and methods inside `State`):
+
+```dart
+String _status = '';
+
+// Isolate.run: just await; the UI keeps drawing.
+Future<void> _sum() async {
+  final sum = await Work.sum(1000000, ms: 2000);
+  if (mounted) setState(() => _status = 'Sum: $sum');
+}
+
+// Rust thread: progress arrives while the work runs.
+Future<void> _sumWithProgress() async {
+  final sum = await Work.sumWithProgress(
+    1000000,
+    ms: 2000,
+    onProgress: (p) {
+      if (mounted) setState(() => _status = 'Working: $p%');
+    },
+  );
+  if (mounted) setState(() => _status = 'Sum: $sum');
+}
+```
+
+Key points:
+- **`Isolate.run`** is the simplest way: the same synchronous call, but in a separate isolate. The Rust library is visible from any isolate.
+- **Only numbers, strings, and lists go into `Isolate.run`.** A `Finalizable` object (for example, `Calc` from section 13) can't be sent: Dart fails with `object is unsendable`. So you pass its address as an `int` and call `_keepAlive()` after `await` (section 14.4).
+- **`NativeCallable.listener`:** a call from a Rust thread doesn't run immediately; it goes into the isolate's event queue. That's why the callback returns only `void`, and Rust doesn't wait for Dart. `close()` is required after the last call.
+- **`if (mounted)` is required:** Rust finishes even if the page has already been closed.
+- How to check that the UI isn't blocked, tests, a page with progress, and `pushAsync` for a Rust object are in section 14.
+
 #### Rules
 
 - **No `pub mod` line, no functions.** A file without a `pub mod <name>;` line in `lib.rs` is not compiled at all, and cbindgen does not see it either. There is no error: the functions just do not appear in the `.h` or in `native_bindings.g.dart`.
@@ -457,8 +589,8 @@ native/src/
 
 #### What else to change
 
-**Nothing:**
-- `cbindgen.toml`, `tool/ffigen.dart` and `hook/build.dart` stay as they are. The hook watches all `.rs` files in `native/src/`, including subfolders.
+**Almost nothing:**
+- `cbindgen.toml` and `hook/build.dart` stay as they are, and so does `tool/ffigen.dart`, except for the `typealias` line for the callback from `work.rs`. The hook watches all `.rs` files in `native/src/`, including subfolders.
 - After adding a file, run `dart run tool/ffigen.dart`. Functions from all modules end up in **one** `lib/src/native_bindings.g.dart`. How to split them into separate `.g.dart` files is described in section 11.1.
 
 It is convenient to keep the wrapper for a new module in a separate Dart file, for example `lib/src/counter.dart`:
@@ -477,7 +609,8 @@ abstract final class Counter {
 > **Verified** on a copy of the project:
 > - `simple.rs` + `counter.rs` + `audio/volume.rs`, included via `pub mod`: `cargo test` passed (2 tests), all 7 functions are in the bindings, `flutter analyze` reports no issues, `flutter test` passed;
 > - the variant with `mod` instead of `pub mod`: cbindgen sees all the functions, and `nm` finds all 6 exported functions in `libnative.dylib`;
-> - identical names in two files give a build error.
+> - identical names in two files give a build error;
+> - `work.rs` and the wrapper: `Isolate.run` and the callback from a Rust thread return the result, and the page example shows it in both variants (`flutter test`).
 
 ### `native/build.rs` (new file)
 
@@ -1133,7 +1266,7 @@ An `abstract final class` with `static` methods is just a namespace: you cannot 
 
 How this differs from our example: in pixer the wrapper is a **class with instances**, because each `Pixer` owns its own Rust object. In ours the methods are `static`, because the Rust functions are either stateless (`add`) or use one global state (`COUNTER`).
 
-Rule: if Rust hands you a pointer to an object that you must free later, make a class with instances and a `NativeFinalizer`, as in pixer.
+Rule: if Rust hands you a pointer to an object that you must free later, make a class with instances and a `NativeFinalizer`, as in pixer. An example that frees memory when a page closes is in section 13.
 
 Do not copy `tool/generate_bindings.dart` from pixer as is: it uses ffigen 20 with the old API (`headers:`, `functions: Functions(include: ...)`). In ffigen 23 these are `input:` and `visitors:`, as in step 4.
 
@@ -1722,6 +1855,550 @@ Conversely, `source: build` always builds through cargo. This is handy when you 
   ```
   I did not verify whether a Flutter app on Windows needs this.
 - **Why the flags are in `build.rs` and not in `.cargo/config.toml`, as in pixer.** The `RUSTFLAGS` environment variable of whoever runs the build **replaces** `rustflags` from `config.toml`, and the 16 KB flag silently disappears. The output of `build.rs` is always applied. This is the explanation from a comment in frustbite's `native/build.rs`.
+
+---
+
+## 13. Memory: who frees it and when
+
+Question: Rust logic is used on one page of the app. What happens to memory when the page is closed?
+
+**In short:** the Dart garbage collector frees only Dart memory. It cannot see memory that Rust allocated. Rust frees that memory: on its own if it never left the function, or when Dart calls a free function.
+
+### 13.1. What lives where
+
+| What | Whose memory | When it is freed |
+| --- | --- | --- |
+| The `libnative` library itself (code) | the process | never: loaded on the first call and not unloaded until the process ends |
+| A `static` in Rust (`COUNTER`) | Rust | never. Close the page and the value stays. Open it again and `counter_value()` returns the old one |
+| Local variables inside a Rust function (`Vec`, `String`, `Box`) | Rust | automatically, at the end of the function (`drop`). Nothing to do |
+| `int`, `double`, `bool` as arguments and results | copied | nothing to free |
+| A pointer returned by Rust (`into_raw`: a string, an object) | Rust | only when Dart calls `*_free`. If it doesn't, that's a leak |
+| A string passed by Dart (`toNativeUtf8`) | native heap (malloc) | only `calloc.free` or an `arena` |
+| `State` fields, other Dart objects | Dart | the garbage collector, after the page is removed |
+
+- In rusttest3 (`native_add`, `counter_add`) there is nothing to free: only `int`.
+- The counter lives in a `static` and survives closing the page. If each page needs its own fresh one, make an object, as in 13.2.
+- When the app process ends, the OS takes back all its memory, both Rust and Dart.
+
+### 13.2. A Rust object for the lifetime of a page
+
+The scheme:
+1. Rust creates an object on the heap and hands Dart a pointer (`Box::into_raw`). From then on Rust won't free it by itself.
+2. Dart holds the pointer while the page is open.
+3. In the page's `dispose()`, Dart calls `calc_free`. `Box::from_raw` gives ownership back to Rust, and `drop` frees the object together with everything inside it (`Vec`).
+
+`native/src/calc.rs` (and `pub mod calc;` in `native/src/lib.rs`):
+
+```rust
+//! An object that lives while the page is open.
+use std::sync::atomic::{AtomicI64, Ordering};
+
+/// How many `Calc` are alive right now. Only for checking for leaks.
+static LIVE: AtomicI64 = AtomicI64::new(0);
+
+/// Stores the entered numbers. Dart can't see the fields: to Dart it's just a pointer.
+pub struct Calc {
+    numbers: Vec<i64>,
+}
+
+impl Drop for Calc {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Creates a `Calc`. Free it with `calc_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn calc_new() -> *mut Calc {
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    Box::into_raw(Box::new(Calc { numbers: Vec::new() }))
+}
+
+/// Adds a number and returns the sum of all numbers.
+///
+/// # Safety
+/// `calc` came from `calc_new` and has not been freed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calc_push(calc: *mut Calc, value: i64) -> i64 {
+    let calc = unsafe { &mut *calc };
+    calc.numbers.push(value);
+    calc.numbers.iter().sum()
+}
+
+/// Frees a `Calc` together with its `Vec`.
+///
+/// # Safety
+/// `calc` came from `calc_new` and has not been freed yet (or is null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calc_free(calc: *mut Calc) {
+    if !calc.is_null() {
+        drop(unsafe { Box::from_raw(calc) });
+    }
+}
+
+/// How many `Calc` have not been freed yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn calc_live_count() -> i64 {
+    LIVE.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_push_free() {
+        let before = calc_live_count();
+        let calc = calc_new();
+        assert_eq!(unsafe { calc_push(calc, 2) }, 2);
+        assert_eq!(unsafe { calc_push(calc, 3) }, 5);
+        unsafe { calc_free(calc) };
+        assert_eq!(calc_live_count(), before);
+    }
+}
+```
+
+- cbindgen turns `Calc` into an opaque type `typedef struct Calc Calc;`: the fields don't go into the `.h`. ffigen turns that into `final class Calc extends ffi.Opaque {}`.
+- ffigen prints `[WARNING]: No definition found for declaration ... Calc` while doing this. For an opaque type that's normal.
+- `calc_live_count` and `LIVE` are only for checking for leaks; you can skip them in your own code.
+
+`lib/src/calc.dart`: the wrapper
+
+```dart
+import 'dart:ffi';
+
+import 'native_bindings.g.dart' as raw;
+
+/// The Rust object `Calc`. Rust allocated its memory, and the Dart garbage
+/// collector doesn't know about it. We free it ourselves in [dispose];
+/// NativeFinalizer is a safety net in case [dispose] is never called.
+final class Calc implements Finalizable {
+  Calc() : _ptr = raw.calc_new() {
+    _finalizer.attach(this, _ptr.cast(), detach: this);
+  }
+
+  static final _finalizer = NativeFinalizer(
+    Native.addressOf<NativeFunction<Void Function(Pointer<raw.Calc>)>>(
+      raw.calc_free,
+    ).cast(),
+  );
+
+  /// How many `Calc` are alive in Rust right now. For tests and debugging.
+  static int get liveCount => raw.calc_live_count();
+
+  Pointer<raw.Calc> _ptr;
+
+  /// Adds a number, returns the sum.
+  int push(int value) {
+    if (_ptr == nullptr) throw StateError('Calc is already freed');
+    return raw.calc_push(_ptr, value);
+  }
+
+  /// Frees the memory in Rust. Calling it again does nothing.
+  void dispose() {
+    if (_ptr == nullptr) return;
+    _finalizer.detach(this); // otherwise the finalizer frees it a second time
+    raw.calc_free(_ptr);
+    _ptr = nullptr;
+  }
+}
+```
+
+`lib/calc_page.dart`: the page
+
+```dart
+import 'package:material_ui/material_ui.dart';
+
+import 'src/calc.dart';
+
+/// A page with its own Rust object: created with it, freed with it.
+class CalcPage extends StatefulWidget {
+  const CalcPage({super.key});
+
+  @override
+  State<CalcPage> createState() => _CalcPageState();
+}
+
+class _CalcPageState extends State<CalcPage> {
+  final _calc = Calc(); // memory in Rust is allocated here
+  int _sum = 0;
+
+  @override
+  void dispose() {
+    _calc.dispose(); // page closed: memory in Rust is freed
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Calc')),
+    body: Center(
+      child: FilledButton(
+        onPressed: () => setState(() => _sum = _calc.push(5)),
+        child: Text('Sum: $_sum'),
+      ),
+    ),
+  );
+}
+```
+
+`test/calc_test.dart`
+
+```dart
+import 'package:ffi_hello/calc_page.dart';
+import 'package:ffi_hello/src/calc.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+void main() {
+  test('dispose frees the memory in Rust', () {
+    final before = Calc.liveCount;
+    final calc = Calc();
+    expect(Calc.liveCount, before + 1);
+    expect(calc.push(2), 2);
+    expect(calc.push(3), 5);
+
+    calc.dispose();
+    expect(Calc.liveCount, before);
+    calc.dispose(); // second time: nothing
+    expect(Calc.liveCount, before);
+    expect(() => calc.push(1), throwsStateError);
+  });
+
+  testWidgets('page closed: Calc is freed', (tester) async {
+    final before = Calc.liveCount;
+    await tester.pumpWidget(const MaterialApp(home: CalcPage()));
+    expect(Calc.liveCount, before + 1);
+
+    await tester.tap(find.text('Sum: 0'));
+    await tester.pump();
+    await tester.tap(find.text('Sum: 5'));
+    await tester.pump();
+    expect(find.text('Sum: 10'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox()); // the page is gone
+    expect(Calc.liveCount, before);
+  });
+}
+```
+
+Rules:
+- **`dispose()` in `State` is the main place.** Created the object in a field or in `initState`? Free it in `dispose`. Not in `deactivate`, not in `build`.
+- **`NativeFinalizer` is a safety net, not a replacement for `dispose`.** It runs after garbage collection, and you can't know in advance when that happens. Verified: 1000 `Calc` objects without `dispose` were freed after a few garbage collections.
+- **`detach` in `dispose()` is required.** Otherwise the finalizer later calls `calc_free` a second time (double free), and the app crashes.
+- **After `dispose` the pointer is `nullptr`.** A second `dispose` does nothing, and `push` throws a `StateError`. Touching freed memory (use-after-free) crashes the whole app; it is not a Dart exception.
+- **`implements Finalizable`** stops Dart from collecting the object while a call with its pointer is running.
+- **A large Rust object** (an image, an audio buffer): pass its size, `_finalizer.attach(this, _ptr.cast(), detach: this, externalSize: bytes)`. Without it the garbage collector doesn't know about the Rust memory and is in no hurry. I haven't verified this parameter.
+- **Several pages need the object:** create it higher in the tree (in a scope or provider) and free it there, in its `dispose`.
+- **`Native.addressOf` here comes from `dart:ffi`.** If the same file imports the `Native` wrapper from step 6, the names clash: import it with a prefix or rename it.
+
+### 13.3. Strings: shorter with an `arena`
+
+`Native.greet` from step 6 follows the same rule: `native_free_string` for what Rust allocated, `calloc.free` for what Dart allocated. With an `arena` (as pixer does) you don't free the Dart side by hand:
+
+```dart
+  static String greet(String name) => using((arena) {
+    // Everything allocated through the arena is freed when using returns.
+    final result = raw.native_greet(name.toNativeUtf8(allocator: arena).cast());
+    try {
+      return result.cast<Utf8>().toDartString();
+    } finally {
+      raw.native_free_string(result); // Rust allocated this, so Rust frees it
+    }
+  });
+```
+
+This replaces the `greet` method in `abstract final class Native` from step 6.
+
+### 13.4. How to check for leaks
+
+- **A live-object counter in Rust**, like `calc_live_count`: a test opens and closes the page and compares the numbers (`test/calc_test.dart` above).
+- **DevTools → Memory** counts the Dart heap; Rust objects aren't in it. Rust memory only shows up in the process's total memory (RSS).
+- **Native profilers:** Xcode Instruments (Allocations, Leaks) for iOS and macOS, Android Studio Profiler (Native memory) for Android.
+
+> **Verified** on macOS: `cargo test`, `flutter test` (both tests from 13.2), `flutter analyze`. The `NativeFinalizer` safety net (1000 objects without `dispose`) and the `arena` version were verified separately. Not run on a device.
+
+---
+
+## 14. Async: long Rust work without freezing the UI
+
+**The key point:** an FFI call is always synchronous. An `@Native` function can't return a `Future`. While Rust is working, the isolate that called it is stuck. In Flutter the main isolate draws the UI, so a 300 ms call means about 18 dropped frames at 60 Hz.
+
+Async is done in one of these ways:
+
+| Way | When it fits | Who provides the thread |
+| --- | --- | --- |
+| A plain call | the function is fast (microseconds): `native_add`, `counter_add` | nobody, everything runs in the current isolate |
+| `Isolate.run(() => raw.f(...))` | one long function, the result arrives once | Dart: a new isolate |
+| `NativeCallable.listener` plus a thread in Rust | you need progress or many events; Rust decides when to call | Rust: `thread::spawn`, tokio |
+
+- **frustbite** uses `Isolate.run` in `lib/src/backend_native.dart` (`waveformAsync`, `decodeAsync`, `renderAsync`).
+- **pixer** gets by with synchronous calls only; many are marked `isLeaf`.
+
+### 14.1. Rust: `native/src/work.rs`
+
+Hook it up with the line `pub mod work;` in `native/src/lib.rs`.
+
+```rust
+//! Long work: a plain function and a function with its own thread and callback.
+use std::{thread, time::Duration};
+
+/// Computes the sum 1..=n and waits `ms` milliseconds, as if it took long.
+/// Blocks the thread it was called from.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum(n: i64, ms: i64) -> i64 {
+    thread::sleep(Duration::from_millis(ms as u64));
+    (1..=n).sum()
+}
+
+/// Callback for `work_sum_start`: progress in percent and the result.
+/// The result only means something when `progress == 100`.
+pub type WorkCallback = extern "C" fn(progress: i64, result: i64);
+
+/// Starts the computation in a new Rust thread and returns right away.
+/// `callback` is called from that thread: 0, 25, 50, 75, and 100 with the result.
+#[unsafe(no_mangle)]
+pub extern "C" fn work_sum_start(n: i64, ms: i64, callback: WorkCallback) {
+    thread::spawn(move || {
+        for progress in [0, 25, 50, 75] {
+            callback(progress, 0);
+            thread::sleep(Duration::from_millis(ms as u64 / 4));
+        }
+        callback(100, (1..=n).sum());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum() {
+        assert_eq!(work_sum(100, 0), 5050);
+    }
+}
+```
+
+- cbindgen turns the `extern "C" fn(...)` type into `typedef void (*WorkCallback)(int64_t progress, int64_t result);`.
+- **In `tool/ffigen.dart`, add a line to the `Visitor`:**
+  ```dart
+  typealias: (node) => node.isIncluded = TypealiasInclude.ifUsed,
+  ```
+  Then ffigen creates `WorkCallbackFunction` and `DartWorkCallbackFunction`. Without this line the callback type is spelled out right inside the `work_sum_start` signature, and you'd have to repeat it by hand in Dart. `= true` won't compile here: it's an enum, not a `bool`.
+
+### 14.2. Dart: `lib/src/work.dart`
+
+```dart
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:isolate';
+
+import 'native_bindings.g.dart' as raw;
+
+abstract final class Work {
+  /// Synchronous: the current isolate (the UI in Flutter) waits while Rust works.
+  static int sumSync(int n, {int ms = 0}) => raw.work_sum(n, ms);
+
+  /// Via Isolate.run: the same synchronous call, but in a separate isolate.
+  static Future<int> sum(int n, {int ms = 0}) =>
+      Isolate.run(() => raw.work_sum(n, ms));
+
+  /// Via a Rust thread: Rust starts its own thread and sends progress to a callback.
+  static Future<int> sumWithProgress(
+    int n, {
+    int ms = 0,
+    void Function(int percent)? onProgress,
+  }) {
+    final done = Completer<int>();
+    late final NativeCallable<raw.WorkCallbackFunction> callback;
+    callback = NativeCallable<raw.WorkCallbackFunction>.listener((
+      int progress,
+      int result,
+    ) {
+      onProgress?.call(progress);
+      if (progress == 100) {
+        callback.close(); // Rust won't call again, so close it
+        done.complete(result);
+      }
+    });
+    raw.work_sum_start(n, ms, callback.nativeFunction);
+    return done.future;
+  }
+}
+```
+
+**`Isolate.run`:**
+- creates an isolate, runs the function in it, returns the result, and the isolate exits;
+- the Rust library is visible from any isolate; nothing to set up;
+- the closure may capture only what can be sent to another isolate: numbers, strings, lists. A `Finalizable` object can't be sent, see 14.4;
+- creating an isolate takes time. For very frequent small calls, keep one long-lived isolate (`Isolate.spawn` and `SendPort`).
+
+**`NativeCallable.listener`:**
+- gives you a pointer to a C function (`nativeFunction`) that can be called from any thread;
+- the call doesn't run immediately; it goes into the isolate's event queue. The Dart function runs when the isolate is free. That's why the callback returns only `void`, and Rust doesn't wait for Dart;
+- **`close()` is required.** An open listener keeps the isolate alive. Close it after the last call from Rust. If Rust calls a callback that is already closed, the behavior is undefined and the app may crash;
+- `NativeCallable.isolateLocal` doesn't work for Rust threads: it can only be called from the same thread, and only during a call from Dart.
+
+### 14.3. The page: `lib/work_page.dart`
+
+```dart
+import 'package:material_ui/material_ui.dart';
+
+import 'src/work.dart';
+
+/// Long work in Rust, while the UI doesn't freeze and shows progress.
+class WorkPage extends StatefulWidget {
+  const WorkPage({super.key});
+
+  @override
+  State<WorkPage> createState() => _WorkPageState();
+}
+
+class _WorkPageState extends State<WorkPage> {
+  String _status = 'Ready to start';
+
+  Future<void> _start() async {
+    final sum = await Work.sumWithProgress(
+      1000000,
+      ms: 2000,
+      onProgress: (p) {
+        if (mounted) setState(() => _status = 'Working: $p%');
+      },
+    );
+    // The page may have been closed while Rust was working.
+    if (mounted) setState(() => _status = 'Sum: $sum');
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Work')),
+    body: Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 16,
+        children: [
+          Text(_status),
+          const CircularProgressIndicator(), // spinning: the UI isn't frozen
+          FilledButton(onPressed: _start, child: const Text('Compute')),
+        ],
+      ),
+    ),
+  );
+}
+```
+
+- **`if (mounted)` is required.** Rust finishes even if the page was closed, and `setState` after `dispose` throws an error.
+- `CircularProgressIndicator` keeps spinning the whole time: the UI isn't frozen.
+
+### 14.4. The Rust object from section 13 in another isolate
+
+Add this method and `import 'dart:isolate';` to the `Calc` class (`lib/src/calc.dart`):
+
+```dart
+  /// Same as [push], but in a separate isolate.
+  Future<int> pushAsync(int value) async {
+    if (_ptr == nullptr) throw StateError('Calc is already freed');
+    // Calc is Finalizable and can't go to another isolate. Send the address.
+    final address = _ptr.address;
+    try {
+      return await Isolate.run(
+        () => raw.calc_push(Pointer.fromAddress(address), value),
+      );
+    } finally {
+      _keepAlive(); // this is used after await, so the finalizer can't run earlier
+    }
+  }
+
+  @pragma('vm:never-inline')
+  void _keepAlive() {}
+```
+
+- **`Calc` can't be sent to another isolate.** If the closure captures `calc`, `Isolate.run` fails with `Illegal argument in isolate message: object is unsendable ... Class: Calc` (verified). So we send the address, a plain `int`. frustbite does the same.
+- **`_keepAlive()` after `await`** keeps `this` alive until the call ends. Otherwise the garbage collector could collect `Calc`, `NativeFinalizer` would free the memory, and Rust would still be working with it. `vm:never-inline` stops the compiler from dropping the empty call.
+- **Don't call `dispose()` until `pushAsync` has finished.** Rust would work with freed memory, and the app would crash.
+- **Two calls at once** means `&mut` to one object from two threads, a data race. Either don't run them in parallel, or keep the data in Rust behind a `Mutex`.
+
+### 14.5. `test/work_test.dart`
+
+```dart
+import 'dart:async';
+
+import 'package:ffi_hello/src/calc.dart';
+import 'package:ffi_hello/src/work.dart';
+import 'package:ffi_hello/work_page.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// How many times the timer fired during the work. 0 means the isolate was busy.
+Future<int> ticksDuring(FutureOr<void> Function() work) async {
+  var ticks = 0;
+  final timer = Timer.periodic(
+    const Duration(milliseconds: 10),
+    (_) => ticks++,
+  );
+  await work();
+  final result = ticks;
+  timer.cancel();
+  return result;
+}
+
+void main() {
+  test('a synchronous call blocks the isolate', () async {
+    expect(await ticksDuring(() => Work.sumSync(100, ms: 300)), 0);
+  });
+
+  test('Isolate.run does not block', () async {
+    late int sum;
+    final ticks = await ticksDuring(() async {
+      sum = await Work.sum(100, ms: 300);
+    });
+    expect(sum, 5050);
+    expect(ticks, greaterThan(5));
+  });
+
+  test('callback from a Rust thread: progress and result', () async {
+    final progress = <int>[];
+    final sum = await Work.sumWithProgress(
+      100,
+      ms: 200,
+      onProgress: progress.add,
+    );
+    expect(sum, 5050);
+    expect(progress, [0, 25, 50, 75, 100]);
+  });
+
+  test('Rust object in Isolate.run', () async {
+    final calc = Calc();
+    expect(await calc.pushAsync(2), 2);
+    expect(await calc.pushAsync(3), 5);
+    calc.dispose();
+  });
+
+  testWidgets('the page shows the result', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: WorkPage()));
+    await tester.tap(find.text('Compute'));
+    // Real time: Rust works in its own thread.
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 2500)),
+    );
+    await tester.pump();
+    expect(find.text('Sum: 500000500000'), findsOneWidget);
+  });
+}
+```
+
+- The timer counts how many times the isolate got to do other things during the work. After a synchronous call it's 0; after `Isolate.run` it's more than 5.
+- In `testWidgets` time is fake, but the Rust thread runs in real time. That's why the wait goes through `tester.runAsync`.
+
+### 14.6. Other cases (not verified)
+
+- **Cancellation.** Put an `AtomicBool` in the Rust task object; a `*_cancel` function sets the flag, and the Rust thread checks it and exits.
+- **A stream of events.** If the listener is called many times with no end, use a `StreamController` instead of a `Completer`, and close the listener in `onCancel`.
+- **async in Rust (tokio).** Rust keeps a `static RUNTIME: OnceLock<Runtime>`, starts a task with `RUNTIME.spawn(...)`, and calls the same callback when done. To Dart it looks the same as `NativeCallable.listener` from 14.2.
+- **Errors.** If the Rust thread panics, nobody calls the callback, and the `Future` hangs forever. Catch the panic with `std::panic::catch_unwind` and pass an error code to the callback.
+- **`isLeaf`.** Very fast functions can be marked in the `Visitor`: `node.isLeaf = true`. Such a call is cheaper, but the function must not run long and can't call into Dart. frustbite marks only a list of cheap functions this way (`_leafSymbols` in `tool/generate_bindings.dart`).
+
+> **Verified** on macOS: `cargo test`, `flutter test` (5 tests from 14.5 plus the tests from 13.2), `flutter analyze`. Not run on a device.
 
 ---
 
